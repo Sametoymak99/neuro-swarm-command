@@ -16,10 +16,11 @@ from datetime import datetime
 from typing import Any, Dict, List, Set
 
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 import config
+from blackbox import FlightBlackboxRecorder
 from brainflow_acquisition import BrainFlowAcquisition
 from drone_bridge import DroneHardwareBridge
 from dsp_calibration import DSPCalibrationPipeline
@@ -33,7 +34,7 @@ logger = logging.getLogger("neuro_swarm.server")
 
 
 class TelemetryHub:
-    """Coordinates BrainFlow/PhysioNet acquisition, DSP, SNN, MAVLink Bridge, and WS clients."""
+    """Coordinates BrainFlow/PhysioNet acquisition, DSP, SNN, MAVLink Bridge, Blackbox, and WS clients."""
 
     def __init__(self):
         self.acquisition = BrainFlowAcquisition(
@@ -42,6 +43,7 @@ class TelemetryHub:
         self.dsp = DSPCalibrationPipeline(sampling_rate=config.SAMPLING_RATE)
         self.snn = SNNInferenceEngine()
         self.drone_bridge = DroneHardwareBridge(mode=config.DRONE_BRIDGE_MODE)
+        self.blackbox = FlightBlackboxRecorder()
 
         self.clients: Set[WebSocket] = set()
         self.stream_task: asyncio.Task | None = None
@@ -326,6 +328,8 @@ class TelemetryHub:
                     "effective_intent": self.acquisition.get_effective_intent(),
                     "model_info": snn_out["model_info"],
                     "energy_metrics": snn_out["energy_metrics"],
+                    "hybrid_bci": self.dsp.last_hybrid_metrics,
+                    "blackbox": self.blackbox.get_status(),
                     "drone_bridge": bridge_out,
                     "swarm_status": {
                         "drone_count": config.SWARM_DRONE_COUNT,
@@ -337,6 +341,7 @@ class TelemetryHub:
                     "events": events_this_tick,
                 }
 
+                self.blackbox.record(packet)
                 await self.broadcast(packet)
             except Exception as exc:
                 logger.exception("Transient error in telemetry_loop: %s", exc)
@@ -426,6 +431,64 @@ async def export_mission_report() -> Dict[str, Any]:
         },
         "mission_events": hub.recent_logs[-25:],
     }
+
+
+@app.get("/api/profiles")
+async def list_calibration_profiles() -> Dict[str, Any]:
+    return {
+        "active_profile": hub.dsp.active_profile_name,
+        "profiles": hub.dsp.list_profiles(),
+    }
+
+
+@app.post("/api/profiles/save")
+async def save_calibration_profile(name: str = "operator_default") -> Dict[str, Any]:
+    saved = hub.dsp.save_profile(name)
+    hub.emit_log("SUCCESS", f"Operatör kalibrasyon profili kaydedildi: {saved['profile_name']}")
+    return saved
+
+
+@app.post("/api/profiles/load/{name}")
+async def load_calibration_profile(name: str) -> Dict[str, Any]:
+    try:
+        loaded = hub.dsp.load_profile(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    hub.emit_log("SUCCESS", f"Operatör kalibrasyon profili yüklendi: {loaded['profile_name']}")
+    return loaded
+
+
+@app.post("/api/blackbox/start")
+async def start_blackbox(tag: str = "mission") -> Dict[str, Any]:
+    st = hub.blackbox.start_session(tag)
+    hub.emit_log("INFO", f"Uçuş Kara Kutusu kaydı başlatıldı: {st['session_file']}")
+    return st
+
+
+@app.post("/api/blackbox/stop")
+async def stop_blackbox() -> Dict[str, Any]:
+    st = hub.blackbox.stop_session()
+    hub.emit_log(
+        "SUCCESS", f"Uçuş Kara Kutusu kaydı tamamlandı ({st['frame_count']} telemetri karesi)."
+    )
+    return st
+
+
+@app.get("/api/blackbox/sessions")
+async def list_blackbox_sessions() -> Dict[str, Any]:
+    return {
+        "status": hub.blackbox.get_status(),
+        "sessions": hub.blackbox.list_sessions(),
+    }
+
+
+@app.get("/api/blackbox/sessions/{filename}")
+async def get_blackbox_session(filename: str, limit: int = 500) -> Dict[str, Any]:
+    try:
+        frames = hub.blackbox.load_session(filename, limit=limit)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"filename": filename, "count": len(frames), "frames": frames}
 
 
 @app.websocket("/ws")

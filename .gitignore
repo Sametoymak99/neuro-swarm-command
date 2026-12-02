@@ -4,6 +4,9 @@ backend/.venv/
 *.py[cod]
 *$py.class
 **/mne_physionet_cache/
+.pytest_cache/
+backend/recordings/
+backend/profiles/
 
 # Node / Frontend
 frontend/node_modules/

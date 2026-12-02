@@ -33,8 +33,13 @@ class DroneHardwareBridge:
     mesh links, and hardware-ready MAVLink v2 frames for 15 autonomous UAVs.
     """
 
-    def __init__(self, mode: str = config.DRONE_BRIDGE_MODE):
+    def __init__(
+        self,
+        mode: str = config.DRONE_BRIDGE_MODE,
+        udp_endpoint: str = config.MAVLINK_UDP_ENDPOINT,
+    ):
         self.mode = mode.upper().strip()
+        self.udp_endpoint = udp_endpoint
         self.drone_count = config.SWARM_DRONE_COUNT
         self.boot_wall_time = time.time()
 
@@ -69,7 +74,7 @@ class DroneHardwareBridge:
 
         try:
             if self.mode == "MAVLINK_UDP":
-                self._mav_conn = mavutil.mavlink_connection(config.MAVLINK_UDP_ENDPOINT)
+                self._mav_conn = mavutil.mavlink_connection(self.udp_endpoint)
             elif self.mode == "MAVLINK_SERIAL":
                 self._mav_conn = mavutil.mavlink_connection(
                     config.MAVLINK_SERIAL_PORT, baud=config.MAVLINK_SERIAL_BAUD
@@ -354,6 +359,7 @@ class DroneHardwareBridge:
         return {
             "bridge_mode": self.mode,
             "protocol": "MAVLink v2 + ESP-NOW Mesh",
+            "active_leader_id": self.active_leader_id,
             "tx_pkt_per_sec": len(self._tx_timestamps),
             "tx_seq": self._tx_seq,
             "lead_target_ned": list(uav_coords[0]),

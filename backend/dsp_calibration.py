@@ -5,20 +5,26 @@ and Hybrid Rate / Delta-Modulation Spike Train Encoder.
 
 from __future__ import annotations
 
+import json
+import pathlib
 import time
-from typing import Any, Dict, List, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from brainflow.data_filter import DataFilter, DetrendOperations, FilterTypes, NoiseTypes
 
 import config
 
+DEFAULT_PROFILES_DIR = pathlib.Path(__file__).resolve().parent / "profiles"
+
 
 class DSPCalibrationPipeline:
     """
-    Applies official BrainFlow 50 Hz Notch + 8-30 Hz Bandpass filters, manages
-    30-second resting-state operator calibration, and encodes normalized EEG
-    into spike trains for snnTorch inference.
+    Applies official BrainFlow 50 Hz Notch + 8-30 Hz Bandpass filters,
+    EOG eye-blink artifact suppression, EMG jaw-clench & SSVEP hybrid BCI decoding,
+    30-second resting-state operator calibration with JSON profile persistence,
+    and encodes normalized EEG into spike trains for snnTorch inference.
     """
 
     def __init__(self, sampling_rate: int = config.SAMPLING_RATE):
@@ -41,11 +47,21 @@ class DSPCalibrationPipeline:
         # 30-Second Calibration State
         self.is_calibrating: bool = False
         self.is_calibrated: bool = False
+        self.active_profile_name: Optional[str] = None
         self.calibration_duration: float = config.CALIBRATION_DURATION_SEC
         self._calib_start_time: float = 0.0
         self._calib_rms_samples: List[np.ndarray] = []
         self._calib_theta_samples: List[np.ndarray] = []
         self._calib_delta_samples: List[np.ndarray] = []
+
+        # Last Hybrid BCI & Artifact Diagnostics
+        self.last_hybrid_metrics: Dict[str, Any] = {
+            "eog_blink_suppressed": False,
+            "emg_rms_uv": 0.0,
+            "emg_brake_triggered": False,
+            "ssvep_target": "NONE",
+            "ssvep_snr_db": 0.0,
+        }
 
         self._rng = np.random.default_rng(101)
 
@@ -56,6 +72,65 @@ class DSPCalibrationPipeline:
         self._calib_rms_samples.clear()
         self._calib_theta_samples.clear()
         self._calib_delta_samples.clear()
+
+    def save_profile(
+        self, name: str, profiles_dir: pathlib.Path = DEFAULT_PROFILES_DIR
+    ) -> Dict[str, Any]:
+        """Persist current operator baseline thresholds to a JSON profile."""
+        safe_name = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_"))
+        if not safe_name:
+            safe_name = "operator_default"
+        profiles_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "profile_name": safe_name,
+            "saved_at": datetime.now().isoformat(),
+            "sampling_rate": self.sampling_rate,
+            "channels": list(config.ELECTRODE_MAP),
+            "baseline_rms": [round(float(v), 4) for v in self.baseline_rms],
+            "baseline_theta_rms": [round(float(v), 4) for v in self.baseline_theta_rms],
+            "delta_thresholds": [round(float(v), 4) for v in self.delta_thresholds],
+        }
+        out_path = profiles_dir / f"{safe_name}.json"
+        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        self.active_profile_name = safe_name
+        return payload
+
+    def load_profile(
+        self, name: str, profiles_dir: pathlib.Path = DEFAULT_PROFILES_DIR
+    ) -> Dict[str, Any]:
+        """Load a previously saved operator calibration profile."""
+        safe_name = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_"))
+        in_path = profiles_dir / f"{safe_name}.json"
+        if not in_path.exists():
+            raise FileNotFoundError(f"Calibration profile not found: {safe_name}")
+        data = json.loads(in_path.read_text(encoding="utf-8"))
+        self.baseline_rms = np.array(data["baseline_rms"], dtype=np.float64)
+        self.baseline_theta_rms = np.array(data["baseline_theta_rms"], dtype=np.float64)
+        self.delta_thresholds = np.array(data["delta_thresholds"], dtype=np.float64)
+        self.is_calibrating = False
+        self.is_calibrated = True
+        self.active_profile_name = safe_name
+        return data
+
+    @staticmethod
+    def list_profiles(profiles_dir: pathlib.Path = DEFAULT_PROFILES_DIR) -> List[Dict[str, Any]]:
+        """List all saved operator calibration profiles."""
+        if not profiles_dir.exists():
+            return []
+        items: List[Dict[str, Any]] = []
+        for fp in sorted(profiles_dir.glob("*.json")):
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                items.append(
+                    {
+                        "profile_name": data.get("profile_name", fp.stem),
+                        "saved_at": data.get("saved_at", ""),
+                        "sampling_rate": data.get("sampling_rate", config.SAMPLING_RATE),
+                    }
+                )
+            except Exception:
+                continue
+        return items
 
     def get_calibration_status(self) -> Dict[str, Any]:
         """Return live calibration progress for frontend HUD."""
@@ -69,27 +144,114 @@ class DSPCalibrationPipeline:
         return {
             "is_calibrating": self.is_calibrating,
             "is_calibrated": self.is_calibrated,
+            "active_profile": self.active_profile_name,
             "elapsed_sec": round(elapsed, 1),
             "total_sec": self.calibration_duration,
             "progress_pct": progress_pct,
             "baseline_rms_uv": [round(float(v), 2) for v in self.baseline_rms],
         }
 
+    def suppress_eog_blinks(
+        self, raw_window: np.ndarray, blink_threshold_uv: float = 95.0
+    ) -> Tuple[np.ndarray, bool]:
+        """
+        Lightweight real-time EOG (eye-blink) artifact suppressor on Fp1 (ch 3) & Fp2 (ch 4).
+        Prevents involuntary blinks from falsely inflating frontal cognitive workload >80%.
+        """
+        cleaned = raw_window.astype(np.float64, copy=True)
+        blink_detected = False
+
+        for ch in (3, 4):  # Fp1, Fp2
+            sig = cleaned[ch]
+            centered = sig - np.median(sig)
+            peak_mask = np.abs(centered) > blink_threshold_uv
+            if np.any(peak_mask):
+                blink_detected = True
+                # Soft-clip EOG excursion using tanh saturation to preserve underlying EEG rhythm
+                cleaned[ch] = np.median(sig) + blink_threshold_uv * np.tanh(
+                    centered / blink_threshold_uv
+                )
+
+        return cleaned, blink_detected
+
+    def analyze_hybrid_bci(
+        self,
+        raw_window: np.ndarray,
+        emg_threshold_uv: float = 48.0,
+        ssvep_snr_threshold_db: float = 7.5,
+    ) -> Dict[str, Any]:
+        """
+        Extract real-time Hybrid BCI features from the raw 250 Hz window:
+          1. EMG Jaw-Clench Emergency Brake (55-100 Hz high-frequency burst RMS on frontal channels)
+          2. SSVEP Gaze Target Estimator (10 Hz / 12 Hz / 15 Hz narrowband SNR on Pz channel)
+        """
+        n_samples = raw_window.shape[1]
+        freqs = np.fft.rfftfreq(n_samples, d=1.0 / self.sampling_rate)
+        hann = np.hanning(n_samples)
+
+        # 1) EMG Jaw-Clench Detection (55-100 Hz on Fp1, Fp2, F3, F4)
+        emg_mask = (freqs >= 55.0) & (freqs <= 100.0)
+        emg_rms_vals: List[float] = []
+        for ch in (3, 4, 5, 6):
+            sig = raw_window[ch] - np.mean(raw_window[ch])
+            spec = np.fft.rfft(sig * hann)
+            band_power = np.sum(np.abs(spec[emg_mask]) ** 2) * (2.0 / (np.sum(hann ** 2) * n_samples))
+            emg_rms_vals.append(float(np.sqrt(max(band_power, 0.0))))
+        emg_rms_uv = float(np.mean(emg_rms_vals))
+        emg_brake_triggered = bool(emg_rms_uv > emg_threshold_uv)
+
+        # 2) SSVEP Frequency Estimation on Pz (ch 7) for 10 Hz / 12 Hz / 15 Hz beacons
+        pz_sig = raw_window[7] - np.mean(raw_window[7])
+        pz_psd = (np.abs(np.fft.rfft(pz_sig * hann)) ** 2) + 1e-12
+        ssvep_targets = {
+            "ALPHA_10HZ": 10.0,
+            "BETA_12HZ": 12.0,
+            "GAMMA_15HZ": 15.0,
+        }
+        best_target = "NONE"
+        best_snr_db = 0.0
+
+        for label, target_hz in ssvep_targets.items():
+            idx = int(np.argmin(np.abs(freqs - target_hz)))
+            sig_pow = float(pz_psd[idx])
+            neighbor_mask = (np.abs(freqs - target_hz) >= 1.5) & (np.abs(freqs - target_hz) <= 3.5)
+            noise_pow = float(np.mean(pz_psd[neighbor_mask])) if np.any(neighbor_mask) else 1e-12
+            snr_db = float(10.0 * np.log10(sig_pow / max(noise_pow, 1e-12)))
+            if snr_db > best_snr_db:
+                best_snr_db = snr_db
+                if snr_db >= ssvep_snr_threshold_db:
+                    best_target = label
+
+        return {
+            "emg_rms_uv": round(emg_rms_uv, 2),
+            "emg_brake_triggered": emg_brake_triggered,
+            "ssvep_target": best_target,
+            "ssvep_snr_db": round(best_snr_db, 2),
+        }
+
     def filter_window(self, raw_window: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Apply BrainFlow DataFilter 50 Hz Notch and 8-30 Hz Bandpass filters
-        channel-by-channel, plus 4-8 Hz Theta Bandpass for cognitive workload analysis.
+        Apply EOG blink suppression + official BrainFlow DataFilter 50 Hz Notch
+        and 8-30 Hz Bandpass filters channel-by-channel, plus 4-8 Hz Theta Bandpass
+        for cognitive workload analysis.
 
         Returns:
             filtered_8_30: shape [8, N] (Mu + Beta sensorimotor & frontal beta)
             filtered_theta: shape [8, N] (4-8 Hz frontal/parietal theta)
         """
-        filtered_8_30 = np.zeros_like(raw_window, dtype=np.float64)
-        filtered_theta = np.zeros_like(raw_window, dtype=np.float64)
+        cleaned_window, eog_blink = self.suppress_eog_blinks(raw_window)
+        hybrid = self.analyze_hybrid_bci(raw_window)
+        self.last_hybrid_metrics = {
+            "eog_blink_suppressed": eog_blink,
+            **hybrid,
+        }
+
+        filtered_8_30 = np.zeros_like(cleaned_window, dtype=np.float64)
+        filtered_theta = np.zeros_like(cleaned_window, dtype=np.float64)
 
         for ch in range(self.num_channels):
             # Contiguous float64 copy required by BrainFlow C++ in-place DataFilter
-            sig_notched = np.ascontiguousarray(raw_window[ch].copy(), dtype=np.float64)
+            sig_notched = np.ascontiguousarray(cleaned_window[ch].copy(), dtype=np.float64)
             DataFilter.detrend(sig_notched, DetrendOperations.CONSTANT.value)
             DataFilter.remove_environmental_noise(
                 sig_notched, self.sampling_rate, NoiseTypes.FIFTY.value
@@ -172,7 +334,7 @@ class DSPCalibrationPipeline:
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
         """
         Full DSP + Spike Encoding step:
-          1. Notch 50 Hz + Bandpass 8-30 Hz & 4-8 Hz
+          1. EOG Blink Suppression + Hybrid BCI (EMG/SSVEP) + Notch 50 Hz + Bandpass 8-30 Hz & 4-8 Hz
           2. Trim filter edge transients (central 192 samples out of 250)
           3. Update 30s resting baseline calibration if active
           4. Encode personalized Rate + Delta-Modulation spike trains [T=24, F=16]
